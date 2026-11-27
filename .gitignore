@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.blend1
+work*/
+normalized/
+mixamo_profile/
+status.json
+inbox/
