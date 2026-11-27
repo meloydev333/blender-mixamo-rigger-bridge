@@ -43,5 +43,15 @@ blender-mixamo-rigger-bridge/
 
 ## Proof
 
-`rigged/test_mixamo_rigged.fbx` — policeman rigged by the real Mixamo
-auto-rigger (49 `mixamorig:` bones, skinned), `test_mixamo_rigged_bl41.blend`.
+Rigged with the real Mixamo auto-rigger via this pipeline (all verified in Blender 4.1):
+
+| Character | Result | Bones |
+|---|---|---|
+| `test.obj` policeman | `rigged/test_mixamo_rigged.fbx` + `_bl41.blend` | 49 `mixamorig:` bones, skinned |
+| Turbo Granny | `rigged/turbogranny_mixamo_rigged.fbx` + `_bl41.blend` | 65 bones, skinned |
+| Alley Avenger (with cape) | `rigged/TheAlleyAvanger_mixamo_rigged.fbx` + `_bl41.blend` | 65 bones, skinned |
+
+The Alley Avenger initially bounced back to the marker screen; the fix was the
+degeneracy guard (adjacent markers kept >=45px apart so Mixamo raycasts them
+onto distinct mesh points) plus unchecking Mixamo's mirror-symmetry (it mirrors
+about the canvas center, which fights per-side computed targets).
