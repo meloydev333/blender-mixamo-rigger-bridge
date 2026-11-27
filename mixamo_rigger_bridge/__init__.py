@@ -6,7 +6,7 @@ with the original materials. Plus one-click arm/leg IK with pole targets.
 bl_info = {
     "name": "UBER-RIGGER",
     "author": "meloydev333",
-    "version": (0, 7, 1),
+    "version": (0, 7, 2),
     "blender": (4, 1, 0),
     "location": "3D Viewport > Sidebar > UBER-RIGGER",
     "description": "Rig the selected mesh with Adobe Mixamo auto-rigger in one click, then add arm/leg IK",
@@ -515,9 +515,12 @@ class MIXAMO_OT_setup_ik(bpy.types.Operator):
             hdir = hdir.normalized() if hdir.length > 1e-6 else mathutils.Vector((0, 0, 1))
             h = make(f"IK.Hand.{tag}", ee.head, ee.head + hdir * hlen, ee.roll)
             handles[(sfx, "arm")] = h.name
-            pp = em.head + (-fwd) * pole_d
-            p = make(f"IK.Pole.Elbow.{tag}", pp, pp + mathutils.Vector((0, 0.06, 0)))
-            poles[(sfx, "arm")] = p.name
+            # Arms get NO pole bone. Mixamo arms rest perfectly straight, and
+            # Blender's IK will not accept a pole target on a straight chain -
+            # the elbow stays locked no matter where the pole is or what the
+            # pole angle is (verified on a real rig: fold frozen at 1.1cm for
+            # every pole position/angle). The elbow direction is seeded below
+            # instead, which works reliably.
         for sfx, tag in sides:
             upper, mid, end = need[(sfx, "leg")]
             eu, em, ee = (eb[n] for n in (upper, mid, end))
@@ -532,19 +535,34 @@ class MIXAMO_OT_setup_ik(bpy.types.Operator):
         # NOTE: rest bones are left UNTOUCHED. Rotating a bone's rest matrix
         # (the old "pre-bend" trick) re-maps its bind pose and shears the
         # skinned mesh at the shoulder/elbow - that was the twisting.
+        #
+        # DO disconnect the arm chain. Mixamo builds LeftArm/ForeArm with
+        # use_connect=True (heads welded to the parent); Blender's IK silently
+        # refuses to solve a connected chain that also has a pole target, so
+        # the limb just stays rigid. The legs are already unconnected, which
+        # is why knees bent and elbows didn't. Disconnecting leaves every
+        # head/tail exactly where it is - rest pose and skinning untouched.
+        for key in list(handles):
+            if key[1] != "arm":
+                continue
+            for _bn in need[key][:2]:
+                eb[_bn].use_connect = False
         bpy.ops.object.mode_set(mode='POSE')
 
         for key in list(handles):
             _upper, mid, end = need[key]
-            hname, pname = handles[key], poles[key]
+            hname = handles[key]
             pb = arm_obj.pose.bones[mid]
             ik = pb.constraints.new('IK')
             ik.name = "UBER_IK"
             ik.target = arm_obj
             ik.subtarget = hname  # NOTE: IK uses 'subtarget' (no underscore)
             ik.chain_count = 2
-            ik.pole_target = arm_obj
-            ik.pole_subtarget = pname
+            # Arms: no pole target (see note where the handle is created).
+            # Legs: pole target steers the knee.
+            if key[1] == "leg":
+                ik.pole_target = arm_obj
+                ik.pole_subtarget = poles[key]
             # No stretching: if the target is out of reach the chain must FOLD
             # rather than silently straighten itself (that "stretch to a
             # straight line" is what made some rigs look rigid/twisted).
@@ -554,33 +572,67 @@ class MIXAMO_OT_setup_ik(bpy.types.Operator):
             # at the joint). Forcing a fixed world orientation is what made the
             # hand look wrenched around.
 
-        # Pole angles.
+        # Elbow direction (arms) + pole angles (legs).
         #
-        # ARMS: use fixed, known-good values instead of probing. The solver
-        # gets ill-conditioned on near-straight T-pose arms and, on Y-up FBX
-        # rigs, returns a straight chain whatever the angle (and probing the
-        # pole dynamically can even crash Blender). 0 left / 180 right are the
-        # values that put the palms down and the elbows behind on Mixamo rigs;
-        # the IK Controls collection lets you tweak them per character.
-        ARM_POLE_DEG = {"L": 0.0, "R": 180.0}
+        # ARMS have no pole, so the elbow folds along the plane the solver
+        # starts from. We pick that plane deliberately: try a few tiny pose
+        # rotations on the upper arm, measure where the elbow actually goes
+        # when the handle is pulled, and keep the seed that sends the elbow
+        # BACKWARD (elbows bend behind the body, knees in front). The winning
+        # seed is left applied - it is a pose, not a rest change, so the
+        # skinned mesh is unaffected.
+        #
+        # LEGS already bend visibly at rest, so the pole solve works; keep it.
         dg = context.evaluated_depsgraph_get()
+        _back = (-fwd).normalized()
+        ARM_SEEDS = [("X", 10), ("X", -10), ("Y", 10), ("Y", -10), ("Z", 10), ("Z", -10)]
         for key in list(handles):
             upper, mid, end = need[key]
             pb = arm_obj.pose.bones[mid]
             ik = next(c for c in pb.constraints if c.name == "UBER_IK")
-            if key[1] == "arm":
-                side = "L" if key[0] == "Left" else "R"
-                deg = ARM_POLE_DEG[side]
-                ik.pole_angle = math.radians(deg)
-                print(f"UBER-RIGGER: {mid} pole={deg} deg (fixed)")
-                continue
-            # LEGS: probe works reliably (knees are clearly bent), so solve.
             hpb = arm_obj.pose.bones[handles[key]]
             root_head = mathutils.Vector(arm.bones[upper].head_local)
             handle_head = mathutils.Vector(arm.bones[handles[key]].head_local)
-            pole_local = mathutils.Vector(arm.bones[poles[key]].head_local)
             _loc = hpb.bone.matrix_local.inverted().to_3x3()
-            hpb.location = _loc @ ((root_head - handle_head) * 0.5)
+            pull = _loc @ ((root_head - handle_head) * 0.22)
+
+            if key[1] == "arm":
+                upb = arm_obj.pose.bones[upper]
+                upb.rotation_mode = 'XYZ'
+                best = None
+                for axis, sdeg in ARM_SEEDS:
+                    rot = [0.0, 0.0, 0.0]
+                    rot["XYZ".index(axis)] = math.radians(sdeg)
+                    upb.rotation_euler = rot
+                    dg.update()
+                    hpb.location = pull
+                    dg.update()
+                    ev = arm_obj.evaluated_get(dg)
+                    sh = ev.pose.bones[upper].matrix.to_translation()
+                    wr = ev.pose.bones[end].matrix.to_translation()
+                    el = ev.pose.bones[mid].matrix.to_translation()
+                    swing = el - (sh + wr) / 2.0
+                    hpb.location = (0.0, 0.0, 0.0)
+                    dg.update()
+                    if swing.length < 1e-4:
+                        continue
+                    score = swing.normalized().dot(_back)
+                    if best is None or score > best[0]:
+                        best = (score, axis, sdeg)
+                # leave the winning seed applied (fold plane hint)
+                upb.rotation_euler = (0.0, 0.0, 0.0)
+                if best is not None:
+                    rot = [0.0, 0.0, 0.0]
+                    rot["XYZ".index(best[1])] = math.radians(best[2])
+                    upb.rotation_euler = rot
+                print(f"UBER-RIGGER: {mid} elbow seed="
+                      f"{best[1]}{best[2]:+d} (backward fit {best[0]:+.2f})"
+                      if best else f"UBER-RIGGER: {mid} elbow seed none")
+                continue
+
+            # LEGS: probe the pole angle.
+            pole_local = mathutils.Vector(arm.bones[poles[key]].head_local)
+            hpb.location = pull
             cands = []
             for deg in range(0, 360, 15):
                 ik.pole_angle = math.radians(deg)
@@ -667,6 +719,7 @@ class MIXAMO_OT_setup_ik(bpy.types.Operator):
                 hp.custom_shape_wire = True
             except Exception:
                 pass
+        for key in list(poles):
             pp = arm_obj.pose.bones[poles[key]]
             pp.custom_shape = w_pole
             pp.use_custom_shape_bone_size = False
@@ -676,7 +729,8 @@ class MIXAMO_OT_setup_ik(bpy.types.Operator):
                 pass
 
         bpy.ops.object.mode_set(mode='OBJECT')
-        self.report({'INFO'}, "IK ready: 4 handles + 4 pole targets (collections: IK Controls / Mixamo Body)")
+        self.report({'INFO'},
+                    "IK ready: 4 handles + 2 knee poles (collections: IK Controls / Mixamo Body)")
         return {'FINISHED'}
 
 
